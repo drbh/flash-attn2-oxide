@@ -156,8 +156,8 @@ fn flash_attn_fwd(
     if bh <= 0 || bh > MAX_BH {
         return Err(err(VALUE_ERROR, &format!("bh must be in 1..={MAX_BH}, got {bh}")));
     }
-    if seqlen_q <= 0 || seqlen_q % BLOCK != 0 || seqlen_k <= 0 || seqlen_k % BLOCK != 0 {
-        return Err(err(VALUE_ERROR, &format!("seqlen_q/seqlen_k must be positive multiples of {BLOCK}, got {seqlen_q}/{seqlen_k}")));
+    if seqlen_q <= 0 || seqlen_k <= 0 {
+        return Err(err(VALUE_ERROR, &format!("seqlen_q/seqlen_k must be positive, got {seqlen_q}/{seqlen_k}")));
     }
 
     // Scalar config from the CPU params vector.
@@ -249,7 +249,7 @@ fn flash_attn_fwd(
     unsafe {
         launch_kernel(
             rt.flash_fn.cu_function(),
-            ((seqlen_q / BLOCK) as u32, bh as u32, 1),
+            (((seqlen_q + BLOCK - 1) / BLOCK) as u32, bh as u32, 1),
             (128, 1, 1),
             FLASH_SMEM_BYTES,
             stream.cast(),

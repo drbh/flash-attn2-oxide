@@ -98,6 +98,14 @@ def main():
     run_case(device, "alibi local (wl=64)",   1, 4, 4, 256, 256, causal=True, wl=64, alibi=True)
     run_case(device, "softcap+alibi+gqa causal", 2, 8, 2, 256, 256, causal=True, softcap=20.0, alibi=True)
     run_case(device, "long causal 1x8x2048",  1, 8, 8, 2048, 2048, causal=True)
+    # Arbitrary (non-multiple-of-64) sequence lengths.
+    run_case(device, "odd full 200",          2, 4, 4, 200, 200)
+    run_case(device, "odd causal 333",        2, 4, 4, 333, 333, causal=True)
+    run_case(device, "odd causal 1000",       1, 8, 8, 1000, 1000, causal=True)
+    run_case(device, "odd gqa causal 130",    2, 8, 2, 130, 130, causal=True)
+    run_case(device, "odd sq<sk 100/250",     1, 4, 4, 100, 250, causal=True)
+    run_case(device, "odd window softcap 300", 1, 4, 4, 300, 300, causal=True, wl=100, softcap=30.0)
+    run_case(device, "odd alibi full 150",    1, 4, 4, 150, 150, alibi=True)
 
     print("\nPASSED (matches the precompiled reference kernel)")
 

@@ -122,6 +122,10 @@ def main():
     run_case(device, "alibi local (wl=64)",   1, 4, 4, 256, 256, causal=True, wl=64, alibi=True)
     # Combined.
     run_case(device, "softcap+alibi+gqa causal", 2, 8, 2, 256, 256, causal=True, softcap=20.0, alibi=True)
+    # Arbitrary (non-multiple-of-64) sequence lengths.
+    run_case(device, "odd causal 333",        2, 4, 4, 333, 333, causal=True)
+    run_case(device, "odd window softcap 300", 1, 4, 4, 300, 300, causal=True, wl=100, softcap=30.0)
+    run_case(device, "odd gqa causal 130",    2, 8, 2, 130, 130, causal=True)
 
     print("\nrejections (unsupported knobs must raise):")
 
@@ -136,8 +140,6 @@ def main():
     check("reject bf16", raises(lambda: fa.fwd(q.bfloat16(), q.bfloat16(), q.bfloat16())), "raises")
     check("reject dropout", raises(lambda: fa.fwd(q, q, q, p_dropout=0.1)), "raises")
     check("reject return_softmax", raises(lambda: fa.fwd(q, q, q, return_softmax=True)), "raises")
-    bad = torch.randn(1, 100, 4, 128, dtype=torch.float16, device=device)
-    check("reject seq%64", raises(lambda: fa.fwd(bad, bad, bad)), "raises")
     hd = torch.randn(1, 128, 4, 64, dtype=torch.float16, device=device)
     check("reject head!=128", raises(lambda: fa.fwd(hd, hd, hd)), "raises")
 

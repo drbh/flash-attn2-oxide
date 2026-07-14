@@ -2,11 +2,10 @@
 
 Mirrors the Dao-AILab flash-attn2 ``fwd`` signature and ``[B, S, H, D]`` layout
 so callers written against flash-attn2 work unchanged, for the subset we
-implement: fp16, head dim 128, seqlens a multiple of 64, arbitrary
-``softmax_scale``, causal / full / sliding-window masking, logit softcapping,
-ALiBi, GQA/MQA, and a ``softmax_lse`` output. Backward, varlen (``cu_seqlens``),
-dropout, bf16, other head dims, and non-multiple-of-64 seqlens are not
-implemented and raise a clear error.
+implement: fp16, head dim 128, arbitrary seqlens, arbitrary ``softmax_scale``,
+causal / full / sliding-window masking, logit softcapping, ALiBi, GQA/MQA, and a
+``softmax_lse`` output. Backward, varlen (``cu_seqlens``), dropout, bf16, and
+other head dims are not implemented and raise a clear error.
 
 The heavy lifting (layout transpose, GQA head-broadcast) is done here in torch
 for now — correct but with copies; the zero-copy fast path is future work. The
@@ -89,8 +88,8 @@ def fwd(
         raise NotImplementedError(f"head dim must be {_HEAD_DIM}, got {d}")
     if k.shape[3] != d or v.shape[3] != d or v.shape[1] != sk or v.shape[2] != hk:
         raise ValueError("k, v must share [B, Sk, Hk, D]")
-    if sq % _BLOCK or sk % _BLOCK:
-        raise NotImplementedError(f"seqlens must be multiples of {_BLOCK}, got q={sq}, k={sk}")
+    if sq <= 0 or sk <= 0:
+        raise ValueError(f"seqlens must be positive, got q={sq}, k={sk}")
     if h % hk != 0:
         raise ValueError(f"num_heads ({h}) must be a multiple of num_heads_k ({hk})")
 

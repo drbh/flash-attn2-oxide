@@ -256,17 +256,17 @@ mod kernels {
             let mut m_row = [-1.0e30f32; 2];
             let mut l_row = [0.0f32; 2];
 
-            // Rightmost key this Q-tile can attend to (causal / window_right
-            // bound), rounded up to a tile so we skip fully-masked KV tiles.
-            let kv_end = if window_right >= 0 {
-                let last_row = (q_row_base + BLOCK_ROWS - 1) as i32;
-                let lim = last_row + 1 + off + window_right;
-                let lim = lim.clamp(0, seqlen_k as i32) as u32;
-                lim.div_ceil(BLOCK_KEYS) * BLOCK_KEYS
+            // Rightmost key any valid row of this Q-tile can attend to (causal /
+            // window_right bound), then the number of 64-key tiles that covers.
+            // The last tile may be partial when seqlen_k isn't a multiple of 64;
+            // its padding keys are masked by `score_elem`.
+            let kv_limit = if window_right >= 0 {
+                let last_row = (q_row_base + BLOCK_ROWS - 1).min(seqlen_q - 1) as i32;
+                (last_row + 1 + off + window_right).clamp(0, seqlen_k as i32) as u32
             } else {
                 seqlen_k
             };
-            let num_tiles = kv_end / BLOCK_KEYS;
+            let num_tiles = kv_limit.div_ceil(BLOCK_KEYS);
 
             macro_rules! stage_tile {
                 ($smem:expr, $src:expr, $base:expr) => {{
@@ -276,20 +276,29 @@ mod kernels {
                     while i < 64 * D_U32 {
                         let row = i / D_U32;
                         let col = i % D_U32;
-                        let g = kv_bh_base + ($base as usize + row) * D_U32 + col;
+                        let krow = $base as usize + row; // absolute key index
+                        let valid = krow < seqlen_k as usize;
+                        // Padding keys (partial last tile) clamp their source
+                        // in-bounds and copy 0 bytes, so `cp.async` zero-fills
+                        // the tile — finite K/V; their scores are masked to -inf.
+                        let src_row = if valid { krow } else { seqlen_k as usize - 1 };
+                        let g = kv_bh_base + src_row * D_U32 + col;
+                        let sz: u32 = if valid { 16 } else { 0 };
                         cp_async_ca_zfill_16(
                             smem.add(row * SMEM_STRIDE_U32 + col),
                             src_ptr.add(g) as *const u8,
-                            16,
+                            sz,
                         );
                         i += THREADS as usize * 4;
                     }
                 }};
             }
 
-            stage_tile!(kbuf0, k.as_ptr(), 0u32);
-            stage_tile!(vbuf0, v.as_ptr(), 0u32);
-            ptx_asm!("cp.async.commit_group;", clobber("memory"));
+            if num_tiles > 0 {
+                stage_tile!(kbuf0, k.as_ptr(), 0u32);
+                stage_tile!(vbuf0, v.as_ptr(), 0u32);
+                ptx_asm!("cp.async.commit_group;", clobber("memory"));
+            }
 
             let mut j = 0u32;
             while j < num_tiles {
@@ -336,15 +345,16 @@ mod kernels {
                 // ── Score transform: softcap, scale, ALiBi, window mask ──
                 let row_g0 = (q_row_base + warp_row + group) as i32;
                 let row_g1 = row_g0 + 8;
+                let key_len = seqlen_k as i32;
                 let mut nt = 0u32;
                 #[unroll]
                 while nt < 8 {
                     let col = (kv_base + nt * 8 + pair * 2) as i32;
                     let f = &mut s[nt as usize];
-                    f[0] = score_elem(f[0], row_g0, col, off, scale, tanh_scale, slope, has_alibi, alibi_causal, window_left, window_right);
-                    f[1] = score_elem(f[1], row_g0, col + 1, off, scale, tanh_scale, slope, has_alibi, alibi_causal, window_left, window_right);
-                    f[2] = score_elem(f[2], row_g1, col, off, scale, tanh_scale, slope, has_alibi, alibi_causal, window_left, window_right);
-                    f[3] = score_elem(f[3], row_g1, col + 1, off, scale, tanh_scale, slope, has_alibi, alibi_causal, window_left, window_right);
+                    f[0] = score_elem(f[0], row_g0, col, off, key_len, scale, tanh_scale, slope, has_alibi, alibi_causal, window_left, window_right);
+                    f[1] = score_elem(f[1], row_g0, col + 1, off, key_len, scale, tanh_scale, slope, has_alibi, alibi_causal, window_left, window_right);
+                    f[2] = score_elem(f[2], row_g1, col, off, key_len, scale, tanh_scale, slope, has_alibi, alibi_causal, window_left, window_right);
+                    f[3] = score_elem(f[3], row_g1, col + 1, off, key_len, scale, tanh_scale, slope, has_alibi, alibi_causal, window_left, window_right);
                     nt += 1;
                 }
 
@@ -440,15 +450,24 @@ mod kernels {
             // convention for an empty row).
             let inv_l0 = if l_row[0] > 0.0 { 1.0f32 / l_row[0] } else { 0.0 };
             let inv_l1 = if l_row[1] > 0.0 { 1.0f32 / l_row[1] } else { 0.0 };
-            let out_row0 = q_bh_base + (q_row_base + warp_row + group) as usize * D_U32;
-            let out_row1 = q_bh_base + (q_row_base + warp_row + group + 8) as usize * D_U32;
+            // Rows past seqlen_q (partial last tile) must not be written.
+            let orow0 = (q_row_base + warp_row + group) as usize;
+            let orow1 = orow0 + 8;
+            let valid0 = orow0 < seqlen_q as usize;
+            let valid1 = orow1 < seqlen_q as usize;
+            let out_row0 = q_bh_base + orow0 * D_U32;
+            let out_row1 = q_bh_base + orow1 * D_U32;
             let mut d = 0u32;
             #[unroll]
             while d < (HEAD_DIM / 8) as u32 {
                 let f = &o_acc[d as usize];
                 let col = (d as usize) * 4 + pair as usize;
-                *o.get_unchecked_mut(out_row0 + col) = cvt_f16x2_f32(f[0] * inv_l0, f[1] * inv_l0);
-                *o.get_unchecked_mut(out_row1 + col) = cvt_f16x2_f32(f[2] * inv_l1, f[3] * inv_l1);
+                if valid0 {
+                    *o.get_unchecked_mut(out_row0 + col) = cvt_f16x2_f32(f[0] * inv_l0, f[1] * inv_l0);
+                }
+                if valid1 {
+                    *o.get_unchecked_mut(out_row1 + col) = cvt_f16x2_f32(f[2] * inv_l1, f[3] * inv_l1);
+                }
                 d += 1;
             }
 
@@ -456,12 +475,14 @@ mod kernels {
             // same row stats; only `pair == 0` writes to avoid duplicate stores.
             if pair == 0 {
                 let lse_base = bh as usize * seqlen_q as usize;
-                let r0 = (q_row_base + warp_row + group) as usize;
-                let r1 = r0 + 8;
                 let lse0 = if l_row[0] > 0.0 { m_row[0] + ln_approx(l_row[0]) } else { f32::INFINITY };
                 let lse1 = if l_row[1] > 0.0 { m_row[1] + ln_approx(l_row[1]) } else { f32::INFINITY };
-                *lse.get_unchecked_mut(lse_base + r0) = lse0;
-                *lse.get_unchecked_mut(lse_base + r1) = lse1;
+                if valid0 {
+                    *lse.get_unchecked_mut(lse_base + orow0) = lse0;
+                }
+                if valid1 {
+                    *lse.get_unchecked_mut(lse_base + orow1) = lse1;
+                }
             }
         }
     }
