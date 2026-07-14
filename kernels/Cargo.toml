@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "flash-attn2-kernels"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Device crate for the flash-attn2-oxide host library. Built with
+# `cargo oxide build` (pinned nightly via rust-toolchain.toml) from the repo
+# root, which emits `kernels-ptx/flash_attn2_kernels.ptx`; the host crate
+# embeds that PTX and loads it at runtime. Standalone workspace so the host
+# crate's plain-cargo builds never try to compile device code.
+[workspace]
+
+[dependencies]
+cuda-device = { path = "../../cuda-oxide/crates/cuda-device" }
+cuda-host = { path = "../../cuda-oxide/crates/cuda-host" }
+cuda-core = { path = "../../cuda-oxide/crates/cuda-core" }

@@ -1,0 +1,20 @@
+[general]
+name = "flash-attn2-oxide"
+version = 1
+edition = 5
+license = "Apache-2.0"
+backends = ["cuda"]
+
+[general.hub]
+repo-id = "kernels-community/flash-attn2-oxide"
+
+# No C++ binding sources: the `__tvm_ffi_*` exports come from the Rust crate.
+[tvm-ffi]
+
+# The host crate in the project root. The device code is compiled to PTX
+# ahead of time (`kernels-ptx/`, see README) and embedded, so this build is
+# plain cargo and needs no cuda-oxide codegen backend.
+[rust-kernel.flash_attn]
+backend = "cuda"
+crate-path = "."
+lib-name = "flash_attn2_oxide"

@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "flash-attn2-oxide"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# The device kernel is compiled from the `kernels` device crate into PTX by
+# `cargo oxide build` (interop mode); this crate embeds that PTX. The crate
+# itself is plain (nightly) host code — no cuda-oxide codegen — so a regular
+# `cargo build --release` produces the tvm-ffi cdylib.
+[package.metadata.cuda-oxide.interop]
+kind = "library"
+
+[[package.metadata.cuda-oxide.device-crates]]
+manifest-path = "kernels/Cargo.toml"
+ptx-dir = "kernels-ptx"
+
+[workspace]
+
+[lib]
+name = "flash_attn2_oxide"
+crate-type = ["cdylib"]
+
+[dependencies]
+# cuda-oxide is not published to crates.io, so pin the fork/rev the PTX in
+# `kernels-ptx/` was generated against. This is a git rather than a `path`
+# dependency because the hermetic (nix) kernel-builder build vendors
+# dependencies from `Cargo.lock` and cannot reach a sibling checkout.
+# To iterate against a local checkout, uncomment the `[patch]` below.
+cuda-core = { git = "https://github.com/drbh/cuda-oxide.git", rev = "bc5f33bb1d556671c35e475439bb821d25caa2cb" }
+tvm-ffi = "0.1.0-alpha.0"
+tvm-ffi-sys = "0.1.0-alpha.0"
+
+# [patch."https://github.com/drbh/cuda-oxide.git"]
+# cuda-core = { path = "../cuda-oxide/crates/cuda-core" }
