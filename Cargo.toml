@@ -7,9 +7,9 @@ edition = "2024"
 license = "Apache-2.0"
 
 # The device kernel is compiled from the `kernels` device crate into PTX by
-# `cargo oxide build` (interop mode); this crate embeds that PTX. The crate
-# itself is plain (nightly) host code — no cuda-oxide codegen — so a regular
-# `cargo build --release` produces the tvm-ffi cdylib.
+# `cargo oxide build` (interop mode); this crate embeds that PTX. Kernel-builder
+# builds this plain host crate as a static component and links it into the
+# tvm-ffi extension.
 [package.metadata.cuda-oxide.interop]
 kind = "library"
 
@@ -18,10 +18,12 @@ manifest-path = "kernels/Cargo.toml"
 ptx-dir = "kernels-ptx"
 
 [workspace]
+members = ["kernels"]
+default-members = ["."]
 
 [lib]
 name = "flash_attn2_oxide"
-crate-type = ["cdylib"]
+crate-type = ["staticlib"]
 
 [dependencies]
 # cuda-oxide is not published to crates.io, so pin the fork/rev the PTX in

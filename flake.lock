@@ -41,7 +41,7 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "narHash": "sha256-ySjbUM2KL8b4MP3peUPXT6lvh0J/Zt9FSDGXR2tY6bA=",
+        "narHash": "sha256-C2YFrvGlpEFaKmgp+j2IEcjAz2Pb+Tq5jiKi3TW3D28=",
         "path": "/home/drbh/Projects/kernels",
         "type": "path"
       },

@@ -4,3 +4,4 @@
 __pycache__/
 kernels-ptx
 build
+result

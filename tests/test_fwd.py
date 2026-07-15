@@ -1,24 +1,31 @@
-"""Parity tests for flash_attn2_oxide.fwd against a torch reference.
-
-The reference implements the exact flash-attn2 score math (softcap, scale,
-ALiBi, sliding-window/causal masking, softmax_lse) transcribed from the
-Dao-AILab source (`flash_api.cpp` set_params_fprop, `mask.h`, `alibi.h`,
-`softmax.h`). It is a semantic oracle, not the flash binary — a `pip install
-flash-attn` gold cross-check is a follow-up.
-
-    .venv/bin/python tests/test_fwd.py
-"""
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#     "apache-tvm-ffi>=0.1.12",
+#     "kernels>=0.16.0",
+#     "numpy>=2.5.1",
+#     "torch>=2.13.0",
+# ]
+# ///
 
 from __future__ import annotations
 
 import math
-import sys
+import os
 from pathlib import Path
 
 import torch
+import tvm_ffi
+from kernels import get_kernel, get_local_kernel
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-import flash_attn2_oxide as fa  # noqa: E402
+_MOD = get_local_kernel(Path(__file__).parent / ".." / "result" / "tvm-ffi01-cu128-x86_64-linux")
+
+
+def fwd(q, k, v, alibi_slopes=None, softmax_scale=None, is_causal=False,
+        window_size_left=-1, window_size_right=-1, softcap=0.0):
+    """The raw tvm-ffi op is positional; keep the reference kwargs here."""
+    return _MOD.fwd(q, k, v, alibi_slopes, softmax_scale, is_causal,
+                    window_size_left, window_size_right, softcap)
 
 
 def ref_fwd(q, k, v, softmax_scale, is_causal, wl, wr, softcap, alibi_slopes):
@@ -74,9 +81,9 @@ def run_case(device, name, b, h, hk, sq, sk, *, causal=False, wl=-1, wr=-1,
         slopes = (2.0 ** (-8.0 * (torch.arange(h, device=device).float() + 1) / h))
     ss = scale if scale is not None else 1.0 / math.sqrt(128)
 
-    out, lse = fa.fwd(q, k, v, softmax_scale=scale, is_causal=causal,
-                      window_size_left=wl, window_size_right=wr, softcap=softcap,
-                      alibi_slopes=slopes)
+    out, lse = fwd(q, k, v, softmax_scale=scale, is_causal=causal,
+                   window_size_left=wl, window_size_right=wr, softcap=softcap,
+                   alibi_slopes=slopes)
     ref_out, ref_lse = ref_fwd(q, k, v, ss, causal, wl, wr, softcap, slopes)
 
     o, r = out.float(), ref_out.float()
@@ -132,16 +139,18 @@ def main():
     def raises(fn):
         try:
             fn()
-        except (NotImplementedError, ValueError):
+        except (NotImplementedError, ValueError, TypeError):
             return True
         return False
 
-    q = torch.randn(1, 128, 4, 128, dtype=torch.float16, device=device)
-    check("reject bf16", raises(lambda: fa.fwd(q.bfloat16(), q.bfloat16(), q.bfloat16())), "raises")
-    check("reject dropout", raises(lambda: fa.fwd(q, q, q, p_dropout=0.1)), "raises")
-    check("reject return_softmax", raises(lambda: fa.fwd(q, q, q, return_softmax=True)), "raises")
-    hd = torch.randn(1, 128, 4, 64, dtype=torch.float16, device=device)
-    check("reject head!=128", raises(lambda: fa.fwd(hd, hd, hd)), "raises")
+    hd = torch.randn(1, 128, 4, 264, dtype=torch.float16, device=device)
+    check("reject head > 256", raises(lambda: fwd(hd, hd, hd)), "raises")
+    # Like the C++ reference, head_size must be a multiple of 8 (the old torch
+    # wrapper padded arbitrary sizes; the kernel-native path rejects them).
+    h9 = torch.randn(1, 128, 4, 9, dtype=torch.float16, device=device)
+    check("reject head % 8 != 0", raises(lambda: fwd(h9, h9, h9)), "raises")
+    f32 = torch.randn(1, 128, 4, 128, dtype=torch.float32, device=device)
+    check("reject f32 dtype", raises(lambda: fwd(f32, f32, f32)), "raises")
 
     print("\nPASSED")
 
