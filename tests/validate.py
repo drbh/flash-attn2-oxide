@@ -12,15 +12,37 @@ from pathlib import Path
 import torch
 from kernels import get_kernel, get_local_kernel
 
-SRC = get_local_kernel(Path(__file__).parent / ".." / "result" / "tvm-ffi01-cu130-x86_64-linux")
+SRC = get_local_kernel(
+    Path(__file__).parent / ".." / "result" / "tvm-ffi01-cu130-x86_64-linux"
+)
 REF = get_kernel("kernels-community/flash-attn2", version=2)
 
 
-def src_fwd(q, k, v, *, alibi_slopes=None, softmax_scale=None, is_causal=False,
-            window_size_left=-1, window_size_right=-1, softcap=0.0):
+def src_fwd(
+    q,
+    k,
+    v,
+    *,
+    alibi_slopes=None,
+    softmax_scale=None,
+    is_causal=False,
+    window_size_left=-1,
+    window_size_right=-1,
+    softcap=0.0,
+):
     """The tvm-ffi op is positional-only; adapt the reference kwargs."""
-    return SRC.fwd(q, k, v, alibi_slopes, softmax_scale, is_causal,
-                   window_size_left, window_size_right, softcap)
+    return SRC.fwd(
+        q,
+        k,
+        v,
+        alibi_slopes,
+        softmax_scale,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+    )
+
 
 CASES = {
     "base": {},

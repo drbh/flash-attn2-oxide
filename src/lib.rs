@@ -77,7 +77,12 @@ const K32_BUCKETS: [i64; 4] = [96, 128, 192, 256];
 /// fits 2+ CTAs/SM at 128 threads — measured faster on sm_89).
 fn default_tile(bucket: i64) -> Tile {
     let rows = if bucket <= 64 { 64 } else { 128 };
-    Tile { rows, threads: (rows * 2) as u32, keys: 64, k32: false }
+    Tile {
+        rows,
+        threads: (rows * 2) as u32,
+        keys: 64,
+        k32: false,
+    }
 }
 
 /// The `_k32` (32-key tile) shape for a bucket: d96/d128 run 128 rows /
@@ -87,7 +92,12 @@ fn default_tile(bucket: i64) -> Tile {
 /// budget (their 64-key shapes must single-buffer).
 fn k32_tile(bucket: i64) -> Tile {
     let threads = if bucket <= 128 { 128 } else { 256 };
-    Tile { rows: 128, threads, keys: 32, k32: true }
+    Tile {
+        rows: 128,
+        threads,
+        keys: 32,
+        k32: true,
+    }
 }
 
 /// Per-(bucket, masking) tile selection, mirroring the C++ sm86/89 policy
@@ -131,7 +141,10 @@ fn flash_smem_bytes(bucket: i64, tile: Tile) -> u32 {
     let tile_bytes = tile.keys * stride * 4;
     let nbuf = if 4 * tile_bytes <= SMEM_BUDGET { 4 } else { 2 };
     let total = nbuf * tile_bytes;
-    debug_assert!(total >= tile.rows as usize * stride * 4, "Q staging exceeds K/V smem");
+    debug_assert!(
+        total >= tile.rows as usize * stride * 4,
+        "Q staging exceeds K/V smem"
+    );
     total as u32
 }
 
@@ -160,7 +173,6 @@ const KERNELS_PTX: &str = include_str!(concat!(
 unsafe extern "C" {
     fn TVMFFIEnvTensorAlloc(prototype: *mut DLTensor, out: *mut TVMFFIObjectHandle) -> i32;
 }
-
 
 /// Transfer ownership of an owned `Any` into a raw `TVMFFIAny` for the FFI
 /// return slot. NOT `Any::into_raw_ffi_any`: in tvm-ffi 0.1.0-alpha.0 that
@@ -195,8 +207,12 @@ fn runtime(device: i32) -> Result<&'static Runtime> {
     if let Some(rt) = map.get(&device) {
         return Ok(rt);
     }
-    let ctx = CudaContext::new(device as usize)
-        .map_err(|e| err(RUNTIME_ERROR, &format!("cuda context (device {device}): {e:?}")))?;
+    let ctx = CudaContext::new(device as usize).map_err(|e| {
+        err(
+            RUNTIME_ERROR,
+            &format!("cuda context (device {device}): {e:?}"),
+        )
+    })?;
     let module = ctx
         .load_module_from_ptx_src(KERNELS_PTX)
         .map_err(|e| err(RUNTIME_ERROR, &format!("load kernels PTX: {e:?}")))?;
@@ -233,9 +249,9 @@ fn runtime(device: i32) -> Result<&'static Runtime> {
             }
         }
     }
-    let sm_count = ctx
-        .multiprocessor_count()
-        .map_err(|e| err(RUNTIME_ERROR, &format!("query SM count: {e:?}")))? as i64;
+    let sm_count =
+        ctx.multiprocessor_count()
+            .map_err(|e| err(RUNTIME_ERROR, &format!("query SM count: {e:?}")))? as i64;
     let rt: &'static Runtime = Box::leak(Box::new(Runtime {
         ctx,
         _module: module,
@@ -276,8 +292,12 @@ fn alloc_tensor(shape: &[i64], dtype: DLDataType, device: DLDevice) -> Result<Te
             },
         })
     };
-    any.try_as::<Tensor>()
-        .ok_or_else(|| err(RUNTIME_ERROR, "environment tensor allocator returned a non-tensor"))
+    any.try_as::<Tensor>().ok_or_else(|| {
+        err(
+            RUNTIME_ERROR,
+            "environment tensor allocator returned a non-tensor",
+        )
+    })
 }
 
 /// Convert positional argument `i` with a caller-grade error message.
@@ -313,10 +333,16 @@ fn check_qkv(name: &str, t: &Tensor) -> Result<(bool, Strides)> {
     let is_f16 = dt.code == DLDataTypeCode::kDLFloat as u8 && dt.bits == 16 && dt.lanes == 1;
     let is_bf16 = dt.code == DLDataTypeCode::kDLBfloat as u8 && dt.bits == 16 && dt.lanes == 1;
     if !is_f16 && !is_bf16 {
-        return Err(err(TYPE_ERROR, &format!("{name} must be float16 or bfloat16")));
+        return Err(err(
+            TYPE_ERROR,
+            &format!("{name} must be float16 or bfloat16"),
+        ));
     }
     if t.ndim() != 4 {
-        return Err(err(VALUE_ERROR, &format!("{name} must be 4-D [B, S, H, D]")));
+        return Err(err(
+            VALUE_ERROR,
+            &format!("{name} must be 4-D [B, S, H, D]"),
+        ));
     }
     let shape = t.shape();
     let strides = t.strides();
@@ -352,7 +378,10 @@ fn check_qkv(name: &str, t: &Tensor) -> Result<(bool, Strides)> {
         }
         let st_u32 = st / 2; // elements -> u32 pairs
         if st_u32 > u32::MAX as i64 {
-            return Err(err(VALUE_ERROR, &format!("{name} stride for dim {i} too large")));
+            return Err(err(
+                VALUE_ERROR,
+                &format!("{name} stride for dim {i} too large"),
+            ));
         }
         s[i] = st_u32 as u32;
     }
@@ -392,7 +421,10 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
     let (k_bf16, k_str) = check_qkv("k", &k)?;
     let (v_bf16, v_str) = check_qkv("v", &v)?;
     if k_bf16 != q_bf16 || v_bf16 != q_bf16 {
-        return Err(err(TYPE_ERROR, "q, k, v must share dtype (all f16 or all bf16)"));
+        return Err(err(
+            TYPE_ERROR,
+            "q, k, v must share dtype (all f16 or all bf16)",
+        ));
     }
     let is_bf16 = q_bf16;
 
@@ -403,7 +435,10 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
     let seqlen_k = k.shape()[1];
     let hk = k.shape()[2];
     if k.shape()[0] != b || k.shape()[3] != d {
-        return Err(err(VALUE_ERROR, "k must be [B, Sk, Hk, D] with q's batch and head dim"));
+        return Err(err(
+            VALUE_ERROR,
+            "k must be [B, Sk, Hk, D] with q's batch and head dim",
+        ));
     }
     if v.shape() != k.shape() {
         return Err(err(VALUE_ERROR, "v must have k's shape [B, Sk, Hk, D]"));
@@ -417,7 +452,10 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
     if d > HEAD_DIMS[HEAD_DIMS.len() - 1] {
         return Err(err(
             VALUE_ERROR,
-            &format!("head dim must be <= {}, got {d}", HEAD_DIMS[HEAD_DIMS.len() - 1]),
+            &format!(
+                "head dim must be <= {}, got {d}",
+                HEAD_DIMS[HEAD_DIMS.len() - 1]
+            ),
         ));
     }
     if d < 8 || d % 8 != 0 {
@@ -442,7 +480,10 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
     let device = q.device();
     for (name, t) in [("k", &k), ("v", &v)] {
         if t.device().device_id != device.device_id {
-            return Err(err(VALUE_ERROR, &format!("{name} must be on the same device as q")));
+            return Err(err(
+                VALUE_ERROR,
+                &format!("{name} must be on the same device as q"),
+            ));
         }
     }
 
@@ -454,7 +495,10 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
             if t.device().device_type != DLDeviceType::kDLCUDA
                 || t.device().device_id != device.device_id
             {
-                return Err(err(TYPE_ERROR, "alibi_slopes must be a CUDA tensor on q's device"));
+                return Err(err(
+                    TYPE_ERROR,
+                    "alibi_slopes must be a CUDA tensor on q's device",
+                ));
             }
             if dt.code != DLDataTypeCode::kDLFloat as u8 || dt.bits != 32 || dt.lanes != 1 {
                 return Err(err(TYPE_ERROR, "alibi_slopes must be float32"));
@@ -611,7 +655,10 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
     let flash_fn = rt.fns.get(&(bucket, tile.k32, is_bf16)).ok_or_else(|| {
         err(
             RUNTIME_ERROR,
-            &format!("no kernel for bucket {bucket} k32={} bf16={is_bf16}", tile.k32),
+            &format!(
+                "no kernel for bucket {bucket} k32={} bf16={is_bf16}",
+                tile.k32
+            ),
         )
     })?;
     rt.ctx
@@ -620,7 +667,11 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
     unsafe {
         launch_kernel(
             flash_fn.cu_function(),
-            (((seqlen_q + tile.rows - 1) / tile.rows) as u32, bh as u32, 1),
+            (
+                ((seqlen_q + tile.rows - 1) / tile.rows) as u32,
+                bh as u32,
+                1,
+            ),
             (tile.threads, 1, 1),
             flash_smem_bytes(bucket, tile),
             stream.cast(),
@@ -660,4 +711,3 @@ pub unsafe extern "C" fn __tvm_ffi_fwd(
         }
     }
 }
-
