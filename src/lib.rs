@@ -1,43 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-
-//! Flash-attention 2 forward (cuda-oxide) behind the stable TVM FFI ABI.
-//!
-//! The device kernel lives in `kernels/` (a cuda-oxide device crate) and is
-//! compiled to PTX by `cargo oxide build`; this crate embeds that PTX, loads
-//! it lazily onto the tensor's CUDA device, and exports one tvm-ffi function
-//! implementing the Dao-AILab flash-attn2 `fwd` semantics end to end — no
-//! Python logic anywhere:
-//!
-//! ```text
-//! fwd(q, k, v, alibi_slopes, softmax_scale, is_causal,
-//!     window_size_left, window_size_right, softcap) -> [out, softmax_lse]
-//! ```
-//!
-//! Arguments (positional — the TVM FFI ABI has no keywords):
-//! - `q`: f16/bf16 CUDA `[B, seqlen_q, H, D]`; `k`, `v`: same dtype
-//!   `[B, seqlen_k, Hk, D]` with `H % Hk == 0` (GQA/MQA is kernel-native).
-//!   Tensors may be **strided views** (any batch/seq/head strides); only the
-//!   head dim must be contiguous. `D` is any multiple of 8 up to 256 (the
-//!   kernel runs the enclosing compiled bucket of 32/64/96/128/192/256 and
-//!   zero-fills the tail in-kernel — no host padding). `cp.async` staging
-//!   requires 16-byte rows: base pointers 16B-aligned and strides multiples
-//!   of 8 elements (violations raise `ValueError`).
-//! - `alibi_slopes`: `None`, or f32 CUDA contiguous `[H]` or `[B, H]`.
-//! - `softmax_scale`: float or `None` (defaults to `1/sqrt(D)`).
-//! - `is_causal`: bool; `window_size_left`/`window_size_right`: int (−1 =
-//!   unbounded), normalized exactly like flash's `set_params_fprop`.
-//! - `softcap`: float, 0 disables (fold: `scale=softcap`,
-//!   `tanh_scale=softmax_scale/softcap`).
-//!
-//! Returns `[out, softmax_lse]` — `out` is `[B, seqlen_q, H, D]` in q's dtype,
-//! `softmax_lse` is `[B, H, seqlen_q]` f32. Both are allocated through the
-//! **environment DLPack allocator** (`TVMFFIEnvTensorAlloc`), i.e. through the
-//! calling framework's allocator (torch's caching allocator when called from
-//! torch), so they come back as first-class framework tensors on the right
-//! device. The kernel launches on the caller's current stream
-//! (`TVMFFIEnvGetStream`) and returns without syncing. Contract violations
-//! raise `ValueError`/`TypeError` through the FFI.
-
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
@@ -52,15 +12,8 @@ use tvm_ffi_sys::{
     TVMFFIAny, TVMFFIAnyDataUnion, TVMFFIEnvGetStream, TVMFFIObjectHandle, TVMFFITypeIndex,
 };
 
-/// Head-dim buckets the kernel is compiled for (one `#[kernel]` pair each in
-/// `kernels/src/main.rs`) — the same set as Dao-AILab's `HEADDIM_SWITCH`. Must
-/// stay in sync with that list. Any multiple-of-8 head size ≤ 256 runs in the
-/// next bucket up; the kernel zero-fills the tail columns while staging.
 const HEAD_DIMS: [i64; 6] = [32, 64, 96, 128, 192, 256];
-/// CTA tile shape selected per (head-dim bucket, masking): query rows per CTA
-/// (the grid.x tile height), threads per CTA, keys per KV tile, and whether it
-/// is a `_k32` kernel variant. Must match the `def_flash_core!` instantiations
-/// in `kernels/src/main.rs` (`threads = rows * 2 / rfrags`).
+
 #[derive(Clone, Copy)]
 struct Tile {
     rows: i64,
@@ -69,12 +22,8 @@ struct Tile {
     k32: bool,
 }
 
-/// Buckets that compile a `_k32` (32-key tile) variant.
 const K32_BUCKETS: [i64; 4] = [96, 128, 192, 256];
 
-/// The default (64-key) tile shape for a bucket: 128 rows / 8 warps for
-/// buckets ≥ 96, 64 rows / 4 warps for d32/d64 (their small smem footprint
-/// fits 2+ CTAs/SM at 128 threads — measured faster on sm_89).
 fn default_tile(bucket: i64) -> Tile {
     let rows = if bucket <= 64 { 64 } else { 128 };
     Tile {
@@ -85,11 +34,6 @@ fn default_tile(bucket: i64) -> Tile {
     }
 }
 
-/// The `_k32` (32-key tile) shape for a bucket: d96/d128 run 128 rows /
-/// 4 warps (two stacked 16-row row-fragments per warp — the C++ sm86/89
-/// non-causal shape, 2 CTAs/SM); d192/d256 keep 128 rows / 8 warps but halve
-/// the KV tile so the 4-tile working set double-buffers within the smem
-/// budget (their 64-key shapes must single-buffer).
 fn k32_tile(bucket: i64) -> Tile {
     let threads = if bucket <= 128 { 128 } else { 256 };
     Tile {
@@ -100,20 +44,6 @@ fn k32_tile(bucket: i64) -> Tile {
     }
 }
 
-/// Per-(bucket, masking) tile selection, mirroring the C++ sm86/89 policy
-/// (`run_mha_fwd_hdim128`): non-causal, non-windowed (`masked == false`)
-/// d96 runs the 128×32 / 4-warp tile, whose ~27 KiB smem working set and
-/// ≤ 255 regs at 128 threads let TWO CTAs co-reside per SM; causal / windowed
-/// launches keep the default shape (the KV-loop bounds already halve their
-/// work per CTA, and the 8-warp tile measured faster there). d192/d256 always
-/// run their (8-warp) 32-key shape: double-buffered staging and half the live
-/// S/P registers measured faster across the board. d128's 4-warp 32-key shape
-/// measured break-even at best (255 regs with spill; see PARITY.md), so d128
-/// keeps the 64-key tile.
-/// `ctas` is the launch's total CTA count and `sm_count` the device's SM
-/// count: the 4-warp d96 shape also needs a grid that actually reaches
-/// 2 CTAs/SM (at small grids every SM gets a single CTA either way, and 4
-/// warps hide less latency than 8 — measured ~0.65x at 1 CTA/SM grids).
 fn flash_tile(bucket: i64, masked: bool, ctas: i64, sm_count: i64) -> Tile {
     match bucket {
         96 if !masked && ctas >= 2 * sm_count => k32_tile(bucket),
@@ -121,21 +51,13 @@ fn flash_tile(bucket: i64, masked: bool, ctas: i64, sm_count: i64) -> Tile {
         _ => default_tile(bucket),
     }
 }
-/// `gridDim.y` carries `batch * heads` and is architecturally capped at 65535.
+
 const MAX_BH: i64 = 65535;
-/// Max dynamic shared memory per block on sm_8x/9x (99 KiB): the kernel
-/// double-buffers K/V (4 tiles) when its working set fits this, else
-/// single-buffers (2 tiles). Must match `SMEM_BUDGET` in `kernels/src/main.rs`.
+
 const SMEM_BUDGET: usize = 101_376;
-/// Shared-memory row padding (u32) — must match `SMEM_PAD_U32` in the kernel.
+
 const SMEM_PAD_U32: usize = 4;
 
-/// Dynamic shared memory (bytes) the kernel launch must request for a head-dim
-/// `bucket` and tile shape: `nbuf` tiles of `keys rows × (bucket/2 + pad) u32
-/// × 4 B`, where `nbuf` is 4 (double-buffered) when that fits `SMEM_BUDGET`,
-/// else 2. The kernel also stages Q through the same buffers before the KV
-/// loop (`tile.rows × (bucket/2 + pad) u32 × 4 B`), which every compiled shape
-/// fits exactly or under — asserted here.
 fn flash_smem_bytes(bucket: i64, tile: Tile) -> u32 {
     let stride = (bucket / 2) as usize + SMEM_PAD_U32;
     let tile_bytes = tile.keys * stride * 4;
@@ -148,8 +70,6 @@ fn flash_smem_bytes(bucket: i64, tile: Tile) -> u32 {
     total as u32
 }
 
-/// Device-kernel symbol for a head-dim bucket / tile shape / dtype:
-/// `flash_attn_fwd_d{D}[_k32][_bf16]`.
 fn flash_kernel_name(bucket: i64, k32: bool, bf16: bool) -> String {
     format!(
         "flash_attn_fwd_d{bucket}{}{}",
@@ -158,27 +78,15 @@ fn flash_kernel_name(bucket: i64, k32: bool, bf16: bool) -> String {
     )
 }
 
-/// PTX for the kernel, produced by the `kernels` device crate.
 const KERNELS_PTX: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/kernels-ptx/flash_attn2_kernels.ptx"
 ));
 
-// Environment tensor allocation from libtvm_ffi (apache-tvm-ffi 0.1.12). The
-// tvm-ffi-sys 0.1.0-alpha.0 crate predates this API (it declares the removed
-// `TVMFFIEnvGetTensorAllocator`), so bind the current symbol directly.
-// Allocates `prototype` (dtype/ndim/shape/device; strides ignored → compact
-// row-major) through the DLPack allocator installed by the calling framework
-// (e.g. torch's caching allocator) and returns an owned `ffi.Tensor` handle.
 unsafe extern "C" {
     fn TVMFFIEnvTensorAlloc(prototype: *mut DLTensor, out: *mut TVMFFIObjectHandle) -> i32;
 }
 
-/// Transfer ownership of an owned `Any` into a raw `TVMFFIAny` for the FFI
-/// return slot. NOT `Any::into_raw_ffi_any`: in tvm-ffi 0.1.0-alpha.0 that
-/// function copies the (Copy) payload and then still runs `Any`'s destructor,
-/// dec-ref'ing — and typically freeing — the object being returned. Copy the
-/// payload and forget the wrapper instead.
 unsafe fn any_into_raw_owned(mut value: Any) -> TVMFFIAny {
     let raw = unsafe { *Any::as_data_ptr(&mut value) };
     std::mem::forget(value);
@@ -192,9 +100,9 @@ fn err(kind: ErrorKind<'_>, msg: &str) -> Error {
 struct Runtime {
     ctx: Arc<CudaContext>,
     _module: Arc<CudaModule>,
-    /// One loaded function per (head_dim bucket, is_k32_tile, is_bf16).
+
     fns: HashMap<(i64, bool, bool), CudaFunction>,
-    /// Device SM count (tile selection needs it to judge grid occupancy).
+
     sm_count: i64,
 }
 
@@ -216,9 +124,7 @@ fn runtime(device: i32) -> Result<&'static Runtime> {
     let module = ctx
         .load_module_from_ptx_src(KERNELS_PTX)
         .map_err(|e| err(RUNTIME_ERROR, &format!("load kernels PTX: {e:?}")))?;
-    // Load a flash kernel and opt it into >48 KiB dynamic shared memory (the
-    // K/V buffers). The `CudaFunction` wrapper for this is `pub(crate)` in the
-    // pinned cuda-core rev, so drive the driver attribute directly.
+
     let load_flash = |name: &str, smem: u32| -> Result<CudaFunction> {
         let f = module
             .load_function(name)
@@ -240,7 +146,7 @@ fn runtime(device: i32) -> Result<&'static Runtime> {
             if k32 && !K32_BUCKETS.contains(&hd) {
                 continue;
             }
-            // The two tile shapes need different smem opt-ins.
+
             let tile = if k32 { k32_tile(hd) } else { default_tile(hd) };
             let smem = flash_smem_bytes(hd, tile);
             for &bf16 in &[false, true] {
@@ -262,9 +168,6 @@ fn runtime(device: i32) -> Result<&'static Runtime> {
     Ok(rt)
 }
 
-/// Allocate a compact row-major tensor through the environment's DLPack
-/// allocator (the calling framework's allocator — torch's caching allocator
-/// when invoked from torch, on the caller's device and stream).
 fn alloc_tensor(shape: &[i64], dtype: DLDataType, device: DLDevice) -> Result<Tensor> {
     let mut shape_vec: Vec<i64> = shape.to_vec();
     let mut proto = DLTensor {
@@ -281,8 +184,7 @@ fn alloc_tensor(shape: &[i64], dtype: DLDataType, device: DLDevice) -> Result<Te
     if ret != 0 {
         return Err(Error::from_raised());
     }
-    // `handle` is an owned `ffi.Tensor`; wrap it in an owned Any (which will
-    // release it) and take a strong `Tensor` reference out of it.
+
     let any = unsafe {
         Any::from_raw_ffi_any(TVMFFIAny {
             type_index: TVMFFITypeIndex::kTVMFFITensor as i32,
@@ -300,7 +202,6 @@ fn alloc_tensor(shape: &[i64], dtype: DLDataType, device: DLDevice) -> Result<Te
     })
 }
 
-/// Convert positional argument `i` with a caller-grade error message.
 fn arg<T: AnyCompatible>(args: &[AnyView], i: usize, name: &str) -> Result<T> {
     TryFromTemp::<T>::try_from(args[i])
         .map(TryFromTemp::into_value)
@@ -312,7 +213,6 @@ fn arg<T: AnyCompatible>(args: &[AnyView], i: usize, name: &str) -> Result<T> {
         })
 }
 
-/// Per-tensor global strides for the kernel, in u32 units (element pairs).
 #[derive(Clone, Copy)]
 struct Strides {
     batch: u32,
@@ -320,11 +220,6 @@ struct Strides {
     head: u32,
 }
 
-/// Validate one of q/k/v: CUDA, f16/bf16, 4-D `[B, S, H, D]`, head dim
-/// contiguous, rows 16-byte aligned (base pointer 16B-aligned, batch/seq/head
-/// strides multiples of 8 elements — the `cp.async` staging granularity).
-/// Returns (is_bf16, strides in u32 units). Dims of extent 1 contribute
-/// stride 0 (their stored stride is meaningless and may be arbitrary).
 fn check_qkv(name: &str, t: &Tensor) -> Result<(bool, Strides)> {
     if t.device().device_type != DLDeviceType::kDLCUDA {
         return Err(err(TYPE_ERROR, &format!("{name} must be a CUDA tensor")));
@@ -364,7 +259,7 @@ fn check_qkv(name: &str, t: &Tensor) -> Result<(bool, Strides)> {
     let mut s = [0u32; 3];
     for i in 0..3 {
         if shape[i] <= 1 {
-            continue; // stride never multiplied by a nonzero index
+            continue;
         }
         let st = strides[i];
         if st < 0 || st % 8 != 0 {
@@ -376,7 +271,7 @@ fn check_qkv(name: &str, t: &Tensor) -> Result<(bool, Strides)> {
                 ),
             ));
         }
-        let st_u32 = st / 2; // elements -> u32 pairs
+        let st_u32 = st / 2;
         if st_u32 > u32::MAX as i64 {
             return Err(err(
                 VALUE_ERROR,
@@ -395,7 +290,6 @@ fn check_qkv(name: &str, t: &Tensor) -> Result<(bool, Strides)> {
     ))
 }
 
-/// The flash-attn2 `fwd` — see the module docs for the full contract.
 fn fwd(args: &[AnyView]) -> Result<Any> {
     if args.len() != 9 {
         return Err(err(
@@ -487,8 +381,6 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
         }
     }
 
-    // ALiBi slopes: f32 CUDA contiguous, [H] (alibi_bs = 0, broadcast over
-    // batch) or [B, H] (alibi_bs = H) — the layouts flash accepts.
     let (has_alibi, alibi_data, alibi_numel, alibi_bs) = match &alibi {
         Some(t) => {
             let dt = t.dtype();
@@ -518,12 +410,9 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
             };
             (1u32, t.data_ptr() as u64, t.numel() as u64, bs as u32)
         }
-        None => (0u32, q.data_ptr() as u64, 0u64, 0u32), // dummy ptr, never read
+        None => (0u32, q.data_ptr() as u64, 0u64, 0u32),
     };
 
-    // Scalar config: softmax scale defaults to 1/sqrt(head dim); softcap folds
-    // to (scale = softcap, tanh_scale = softmax_scale/softcap); windows are
-    // normalized exactly like flash's set_params_fprop.
     let scale = softmax_scale.unwrap_or(1.0 / (d as f64).sqrt());
     let (scale_eff, tanh_scale) = if softcap > 0.0 {
         (softcap, scale / softcap)
@@ -542,8 +431,7 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
         wr = 0;
     }
     let alibi_causal = (wl < 0 && wr == 0) as u32;
-    // A bound on one side leaves the other unbounded but expressed as seqlen_k,
-    // which the kernel's mask treats as "never triggers" — i.e. unbounded.
+
     if wl < 0 && wr >= 0 {
         wl = seqlen_k;
     }
@@ -551,9 +439,6 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
         wr = seqlen_k;
     }
 
-    // Outputs through the environment (framework) allocator: out in q's dtype
-    // [B, Sq, H, D] (the real head size — the kernel skips the bucket tail),
-    // lse f32 [B, H, Sq].
     let out = alloc_tensor(&[b, seqlen_q, h, d], q.dtype(), device)?;
     let lse = alloc_tensor(
         &[b, h, seqlen_q],
@@ -563,18 +448,11 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
 
     let bucket = *HEAD_DIMS.iter().find(|&&x| x >= d).unwrap();
     let rt = runtime(device.device_id)?;
-    // Tile selection: a launch is "masked" when any window/causal bound is
-    // active after normalization (both `wl` and `wr` are set together above,
-    // so testing one side suffices — but test both for clarity). ALiBi and
-    // softcap don't mask, so they don't affect the shape choice. The CTA count
-    // is computed at the 128-row tile height every shape ≥ 96 uses (d32/d64
-    // ignore it).
+
     let ctas_128 = ((seqlen_q + 127) / 128) * bh;
     let tile = flash_tile(bucket, wl >= 0 || wr >= 0, ctas_128, rt.sm_count);
     let stream = unsafe { TVMFFIEnvGetStream(DLDeviceType::kDLCUDA as i32, device.device_id) };
 
-    // Kernel ABI: each slice is (ptr, len in u32/f32 elements); then the scalar
-    // config. Slice lens are the reachable extent under the given strides.
     let hs_u32 = (d / 2) as u64;
     let extent = |shape: &[i64], s: &Strides| -> u64 {
         (shape[0] - 1) as u64 * s.batch as u64
@@ -680,18 +558,10 @@ fn fwd(args: &[AnyView]) -> Result<Any> {
     }
     .map_err(|e| err(RUNTIME_ERROR, &format!("launch flash_attn fwd: {e:?}")))?;
 
-    // Return [out, softmax_lse] as an ffi.Array (a sequence on the Python side).
     let make_array = Function::get_global("ffi.Array")?;
     make_array.call_packed(&[AnyView::from(&out), AnyView::from(&lse)])
 }
 
-/// TVM FFI ABI entry point (`tvm_ffi.load_module(...).fwd`).
-///
-/// Hand-written packed call: the typed `AsPackedCallable` helpers stop at 8
-/// arguments and `fwd` takes 9, and the symbol must be unmangled for `dlsym`.
-///
-/// # Safety
-/// Called by the tvm-ffi runtime with `num_args` valid `TVMFFIAny` values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __tvm_ffi_fwd(
     _handle: *mut c_void,

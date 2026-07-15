@@ -18,9 +18,7 @@ import torch
 import tvm_ffi
 from kernels import get_kernel, get_local_kernel
 
-_MOD = get_local_kernel(
-    Path(__file__).parent / ".." / "result" / "tvm-ffi01-cu128-x86_64-linux"
-)
+_MOD = get_local_kernel(Path(__file__).parent / ".." / "result")
 
 
 def fwd(

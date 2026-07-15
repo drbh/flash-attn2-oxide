@@ -12,9 +12,7 @@ from pathlib import Path
 import torch
 from kernels import get_kernel, get_local_kernel
 
-SRC = get_local_kernel(
-    Path(__file__).parent / ".." / "result" / "tvm-ffi01-cu130-x86_64-linux"
-)
+SRC = get_local_kernel(Path(__file__).parent / ".." / "result")
 REF = get_kernel("kernels-community/flash-attn2", version=2)
 
 

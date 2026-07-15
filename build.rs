@@ -1,10 +1,6 @@
 use std::process::Command;
 
 fn main() {
-    // libtvm_ffi.so ships inside the Python `apache-tvm-ffi` package (the
-    // tvm-ffi / tvm-ffi-sys crates link against it via `tvm-ffi-config`).
-    // Bake its location into the cdylib's rpath so `dlopen` finds it even in
-    // processes that have not imported the tvm_ffi Python module first.
     let out = Command::new("tvm-ffi-config")
         .arg("--libdir")
         .output()

@@ -20,9 +20,7 @@ from kernels import get_kernel, get_local_kernel
 
 _FLASH = get_kernel("kernels-community/flash-attn2", version=2)
 
-_MOD = get_local_kernel(
-    Path(__file__).parent / ".." / "result" / "tvm-ffi01-cu128-x86_64-linux"
-)
+_MOD = get_local_kernel(Path(__file__).parent / ".." / "result")
 
 
 def fwd(
