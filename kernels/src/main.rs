@@ -1,5 +1,7 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
+// FlashAttention forward core and top-level device module wiring.
+
 mod config;
 mod exports;
 mod forward;
@@ -59,6 +61,7 @@ pub unsafe fn flash_attn_core<
     alibi_bs: u32,
 ) {
     unsafe {
+        // Stage 0: derive static shared-memory layout and runtime launch coordinates.
         let layout = SmemLayout::new::<HD, KEYS>();
         let smem = SmemBuffers::new(layout);
 
@@ -98,29 +101,35 @@ pub unsafe fn flash_attn_core<
         let tanh_scale = cfg.tanh_scale;
         let slope = slope * LOG2_E;
 
+        // Stage 1: load this CTA's Q tile into shared memory, then into MMA fragments.
         let q_frag = load_q_frag::<Q_FRAGS, RFRAGS, NFQ, BLOCK_ROWS, THREADS>(
             q, smem.k0, &cfg, &tile, &bases, layout,
         );
 
+        // Stage 2: initialize the online softmax/output state for each resident row.
         let mut o_acc = [[0.0f32; 4]; O_FRAGS];
         let mut m_row = [-1.0e30f32; ROWS];
         let mut l_row = [0.0f32; ROWS];
 
+        // Stage 3: choose the K/V tile range and prefetch the first tile when double buffered.
         let kv_range = KvRange::new::<BLOCK_ROWS, KEYS>(&cfg, tile.q_row_base, off);
         prefetch_first_kv::<KEYS, THREADS>(k, v, &cfg, &tile, &bases, kv_range, smem, layout);
 
         let mut j = kv_range.start_tile;
         while j < kv_range.num_tiles {
             let kv_base = j * KEYS;
+            // Stage 4: stage the current K/V tile and schedule the next tile if available.
             let (k_smem_base, v_smem_base) = stage_kv_tile::<KEYS, THREADS>(
                 k, v, &cfg, &tile, &bases, kv_range, smem, layout, j,
             );
             let mut s = [[0.0f32; 4]; S_FRAGS];
+            // Stage 5: compute QK scores and apply scale, softcap, masks, and ALiBi.
             compute_qk::<BF16, RFRAGS, NFQ, NKT>(&mut s, &q_frag, k_smem_base, &tile, layout);
             apply_scores::<RFRAGS, NKT, BLOCK_ROWS, KEYS>(
                 &mut s, &cfg, &tile, kv_base, off, scale, tanh_scale, slope,
             );
             let mut p_pack = [[0u32; 2]; S_FRAGS];
+            // Stage 6: update online softmax state and pack probabilities for PV MMA.
             online_softmax_pack::<BF16, RFRAGS, NKT, NFO>(
                 &s,
                 &mut p_pack,
@@ -128,6 +137,7 @@ pub unsafe fn flash_attn_core<
                 &mut m_row,
                 &mut l_row,
             );
+            // Stage 7: accumulate P*V into output fragments for this K/V tile.
             accumulate_values::<BF16, RFRAGS, NKT, NFO, PV_CHUNKS>(
                 &mut o_acc,
                 &p_pack,
@@ -140,6 +150,7 @@ pub unsafe fn flash_attn_core<
             j += 1;
         }
 
+        // Stage 8: normalize accumulated output and write output plus logsumexp.
         write_output::<BF16, RFRAGS, NFO>(o, lse, &o_acc, &m_row, &l_row, &cfg, &tile, &bases);
     }
 }

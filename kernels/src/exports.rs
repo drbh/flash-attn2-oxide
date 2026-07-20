@@ -1,3 +1,5 @@
+// CUDA Oxide kernel export specs mapping public entry names to core specializations.
+
 use cuda_device::{DisjointSlice, kernel, launch_bounds};
 
 use crate::flash_attn_core;

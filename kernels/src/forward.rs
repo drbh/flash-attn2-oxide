@@ -1,3 +1,5 @@
+// Forward-kernel building blocks: staging, QK/PV math, scoring, softmax, and output writes.
+
 use crate::config::{FwdConfig, KvRange, LaunchTile, TensorBases};
 use crate::inlined::{cvt, fabs, fast_exp2, fmax, lg2_approx, mma, tanh_approx};
 use cuda_device::async_copy::cp_async_ca_zfill_16;
@@ -16,6 +18,7 @@ const SMEM_PAD_U32: usize = 4;
 
 const SMEM_BUDGET: usize = 101_376;
 
+// Stage 0: describes the shared-memory tile shape used by Q, K, and V staging.
 #[derive(Clone, Copy)]
 pub struct SmemLayout {
     pub d_u32: usize,
@@ -38,6 +41,7 @@ impl SmemLayout {
     }
 }
 
+// Stage 0: owns the dynamic shared-memory buffers used for single or double buffering.
 #[derive(Clone, Copy)]
 pub struct SmemBuffers {
     pub k0: *mut u32,
@@ -62,134 +66,7 @@ impl SmemBuffers {
     }
 }
 
-#[device]
-unsafe fn stage_tile<const KEYS: u32, const THREADS: u32>(
-    smem: *mut u32,
-    src: *const u32,
-    base: u32,
-    gbase: usize,
-    seq_stride: u32,
-    cfg: &FwdConfig,
-    tile: &LaunchTile,
-    layout: SmemLayout,
-) {
-    unsafe {
-        let mut i = tile.tid as usize * 4;
-        while i < KEYS as usize * layout.d_u32 {
-            let row = i / layout.d_u32;
-            let col = i % layout.d_u32;
-            let krow = base as usize + row;
-            let row_ok = krow < cfg.seqlen_k as usize;
-            let col_ok = col < cfg.hs_u32 as usize;
-            let src_row = if row_ok {
-                krow
-            } else {
-                cfg.seqlen_k as usize - 1
-            };
-            let src_col = if col_ok { col } else { 0 };
-            let g = gbase + src_row * seq_stride as usize + src_col;
-            let sz: u32 = if row_ok && col_ok { 16 } else { 0 };
-            cp_async_ca_zfill_16(
-                smem.add(row * layout.stride + col),
-                src.add(g) as *const u8,
-                sz,
-            );
-            i += THREADS as usize * 4;
-        }
-    }
-}
-
-#[device]
-unsafe fn stage_kv_pair<const KEYS: u32, const THREADS: u32>(
-    k_smem: *mut u32,
-    v_smem: *mut u32,
-    k: *const u32,
-    v: *const u32,
-    base: u32,
-    cfg: &FwdConfig,
-    tile: &LaunchTile,
-    bases: &TensorBases,
-    layout: SmemLayout,
-) {
-    unsafe {
-        stage_tile::<KEYS, THREADS>(k_smem, k, base, bases.k, cfg.k.seq, cfg, tile, layout);
-        stage_tile::<KEYS, THREADS>(v_smem, v, base, bases.v, cfg.v.seq, cfg, tile, layout);
-    }
-}
-
-#[device]
-pub unsafe fn prefetch_first_kv<const KEYS: u32, const THREADS: u32>(
-    k: *const u32,
-    v: *const u32,
-    cfg: &FwdConfig,
-    tile: &LaunchTile,
-    bases: &TensorBases,
-    range: KvRange,
-    smem: SmemBuffers,
-    layout: SmemLayout,
-) {
-    unsafe {
-        if layout.double && range.start_tile < range.num_tiles {
-            stage_kv_pair::<KEYS, THREADS>(
-                smem.k0,
-                smem.v0,
-                k,
-                v,
-                range.start_tile * KEYS,
-                cfg,
-                tile,
-                bases,
-                layout,
-            );
-            ptx_asm!("cp.async.commit_group;", clobber("memory"));
-        }
-    }
-}
-
-#[device]
-pub unsafe fn stage_kv_tile<const KEYS: u32, const THREADS: u32>(
-    k: *const u32,
-    v: *const u32,
-    cfg: &FwdConfig,
-    tile: &LaunchTile,
-    bases: &TensorBases,
-    range: KvRange,
-    smem: SmemBuffers,
-    layout: SmemLayout,
-    j: u32,
-) -> (*const u32, *const u32) {
-    unsafe {
-        let kv_base = j * KEYS;
-        if layout.double {
-            let odd = ((j - range.start_tile) & 1) == 1;
-            if j + 1 < range.num_tiles {
-                let next_base = (j + 1) * KEYS;
-                let nxt_k = if odd { smem.k0 } else { smem.k1 };
-                let nxt_v = if odd { smem.v0 } else { smem.v1 };
-                stage_kv_pair::<KEYS, THREADS>(
-                    nxt_k, nxt_v, k, v, next_base, cfg, tile, bases, layout,
-                );
-                ptx_asm!("cp.async.commit_group;", clobber("memory"));
-                ptx_asm!("cp.async.wait_group 1;", clobber("memory"));
-            } else {
-                ptx_asm!("cp.async.wait_group 0;", clobber("memory"));
-            }
-            thread::sync_threads();
-            let kb = if odd { smem.k1 } else { smem.k0 };
-            let vb = if odd { smem.v1 } else { smem.v0 };
-            (kb as *const u32, vb as *const u32)
-        } else {
-            stage_kv_pair::<KEYS, THREADS>(
-                smem.k0, smem.v0, k, v, kv_base, cfg, tile, bases, layout,
-            );
-            ptx_asm!("cp.async.commit_group;", clobber("memory"));
-            ptx_asm!("cp.async.wait_group 0;", clobber("memory"));
-            thread::sync_threads();
-            (smem.k0 as *const u32, smem.v0 as *const u32)
-        }
-    }
-}
-
+// Stage 1: stage Q through shared memory and return its resident MMA fragments.
 #[device]
 pub unsafe fn load_q_frag<
     const FRAGS: usize,
@@ -242,6 +119,139 @@ pub unsafe fn load_q_frag<
     }
 }
 
+// Stage 3/4 helper: copy one global tile into shared memory with boundary zero-fill.
+#[device]
+unsafe fn stage_tile<const KEYS: u32, const THREADS: u32>(
+    smem: *mut u32,
+    src: *const u32,
+    base: u32,
+    gbase: usize,
+    seq_stride: u32,
+    cfg: &FwdConfig,
+    tile: &LaunchTile,
+    layout: SmemLayout,
+) {
+    unsafe {
+        let mut i = tile.tid as usize * 4;
+        while i < KEYS as usize * layout.d_u32 {
+            let row = i / layout.d_u32;
+            let col = i % layout.d_u32;
+            let krow = base as usize + row;
+            let row_ok = krow < cfg.seqlen_k as usize;
+            let col_ok = col < cfg.hs_u32 as usize;
+            let src_row = if row_ok {
+                krow
+            } else {
+                cfg.seqlen_k as usize - 1
+            };
+            let src_col = if col_ok { col } else { 0 };
+            let g = gbase + src_row * seq_stride as usize + src_col;
+            let sz: u32 = if row_ok && col_ok { 16 } else { 0 };
+            cp_async_ca_zfill_16(
+                smem.add(row * layout.stride + col),
+                src.add(g) as *const u8,
+                sz,
+            );
+            i += THREADS as usize * 4;
+        }
+    }
+}
+
+// Stage 3/4 helper: stage matching K and V tiles into their shared-memory buffers.
+#[device]
+unsafe fn stage_kv_pair<const KEYS: u32, const THREADS: u32>(
+    k_smem: *mut u32,
+    v_smem: *mut u32,
+    k: *const u32,
+    v: *const u32,
+    base: u32,
+    cfg: &FwdConfig,
+    tile: &LaunchTile,
+    bases: &TensorBases,
+    layout: SmemLayout,
+) {
+    unsafe {
+        stage_tile::<KEYS, THREADS>(k_smem, k, base, bases.k, cfg.k.seq, cfg, tile, layout);
+        stage_tile::<KEYS, THREADS>(v_smem, v, base, bases.v, cfg.v.seq, cfg, tile, layout);
+    }
+}
+
+// Stage 3: prefetch the first K/V tile when the kernel can double buffer.
+#[device]
+pub unsafe fn prefetch_first_kv<const KEYS: u32, const THREADS: u32>(
+    k: *const u32,
+    v: *const u32,
+    cfg: &FwdConfig,
+    tile: &LaunchTile,
+    bases: &TensorBases,
+    range: KvRange,
+    smem: SmemBuffers,
+    layout: SmemLayout,
+) {
+    unsafe {
+        if layout.double && range.start_tile < range.num_tiles {
+            stage_kv_pair::<KEYS, THREADS>(
+                smem.k0,
+                smem.v0,
+                k,
+                v,
+                range.start_tile * KEYS,
+                cfg,
+                tile,
+                bases,
+                layout,
+            );
+            ptx_asm!("cp.async.commit_group;", clobber("memory"));
+        }
+    }
+}
+
+// Stage 4: expose the current staged K/V tile and enqueue the next tile if possible.
+#[device]
+pub unsafe fn stage_kv_tile<const KEYS: u32, const THREADS: u32>(
+    k: *const u32,
+    v: *const u32,
+    cfg: &FwdConfig,
+    tile: &LaunchTile,
+    bases: &TensorBases,
+    range: KvRange,
+    smem: SmemBuffers,
+    layout: SmemLayout,
+    j: u32,
+) -> (*const u32, *const u32) {
+    unsafe {
+        let kv_base = j * KEYS;
+        if layout.double {
+            let odd = ((j - range.start_tile) & 1) == 1;
+            if j + 1 < range.num_tiles {
+                let next_base = (j + 1) * KEYS;
+                let nxt_k = if odd { smem.k0 } else { smem.k1 };
+                let nxt_v = if odd { smem.v0 } else { smem.v1 };
+                stage_kv_pair::<KEYS, THREADS>(
+                    nxt_k, nxt_v, k, v, next_base, cfg, tile, bases, layout,
+                );
+                ptx_asm!("cp.async.commit_group;", clobber("memory"));
+                ptx_asm!("cp.async.wait_group 1;", clobber("memory"));
+            } else {
+                ptx_asm!("cp.async.wait_group 0;", clobber("memory"));
+            }
+            thread::sync_threads();
+            let kb = if odd { smem.k1 } else { smem.k0 };
+            let vb = if odd { smem.v1 } else { smem.v0 };
+            (kb as *const u32, vb as *const u32)
+        } else {
+            stage_kv_pair::<KEYS, THREADS>(
+                smem.k0, smem.v0, k, v, kv_base, cfg, tile, bases, layout,
+            );
+            ptx_asm!("cp.async.commit_group;", clobber("memory"));
+            ptx_asm!("cp.async.wait_group 0;", clobber("memory"));
+            thread::sync_threads();
+            (smem.k0 as *const u32, smem.v0 as *const u32)
+        }
+    }
+}
+
+// Stage 5: multiply Q fragments by the staged K tile to produce raw score fragments.
 #[device]
 pub unsafe fn compute_qk<
     const BF16: bool,
@@ -279,53 +289,7 @@ pub unsafe fn compute_qk<
     }
 }
 
-#[device]
-pub unsafe fn accumulate_values<
-    const BF16: bool,
-    const RFRAGS: usize,
-    const NKT: usize,
-    const NFO: usize,
-    const PV_CHUNKS: usize,
->(
-    o_acc: &mut [[f32; 4]],
-    p_pack: &[[u32; 2]],
-    v_smem_base: *const u32,
-    tile: &LaunchTile,
-    layout: SmemLayout,
-) {
-    unsafe {
-        let mut kc = 0usize;
-        #[unroll]
-        while kc < PV_CHUNKS {
-            let mut a = [[0u32; 4]; RFRAGS];
-            let mut rf = 0usize;
-            #[unroll]
-            while rf < RFRAGS {
-                let p_lo = &p_pack[rf * NKT + kc * 2];
-                let p_hi = &p_pack[rf * NKT + kc * 2 + 1];
-                a[rf] = [p_lo[0], p_lo[1], p_hi[0], p_hi[1]];
-                rf += 1;
-            }
-            let mut d = 0usize;
-            #[unroll]
-            while d < NFO {
-                let l16 = (tile.lane_id & 15) as usize;
-                let b_row = kc * 16 + l16;
-                let b_col_u32 = d * 4;
-                let b = ldmatrix_x2_trans(v_smem_base.add(b_row * layout.stride + b_col_u32));
-                let mut rf = 0usize;
-                #[unroll]
-                while rf < RFRAGS {
-                    o_acc[rf * NFO + d] = mma::<BF16>(o_acc[rf * NFO + d], a[rf], b);
-                    rf += 1;
-                }
-                d += 1;
-            }
-            kc += 1;
-        }
-    }
-}
-
+// Stage 5: bundles the runtime scoring knobs used by scale, masking, softcap, and ALiBi.
 #[derive(Clone, Copy)]
 struct ScoreArgs {
     off: i32,
@@ -339,6 +303,7 @@ struct ScoreArgs {
     window_right: i32,
 }
 
+// Stage 5 helper: apply scale, optional softcap, and optional ALiBi without masking.
 #[device]
 fn score_base(args: ScoreArgs, raw: f32, row: i32, col: i32) -> f32 {
     let x = if args.tanh_scale > 0.0 {
@@ -357,6 +322,7 @@ fn score_base(args: ScoreArgs, raw: f32, row: i32, col: i32) -> f32 {
     s
 }
 
+// Stage 5 helper: extend base scoring with padding, causal, and local-window masks.
 #[device]
 fn score_masked(args: ScoreArgs, raw: f32, row: i32, col: i32) -> f32 {
     let mut s = score_base(args, raw, row, col);
@@ -369,6 +335,7 @@ fn score_masked(args: ScoreArgs, raw: f32, row: i32, col: i32) -> f32 {
     s
 }
 
+// Stage 5 helper: statically select the masked or unmasked score path for one element.
 #[device]
 fn score_elem<const MASK: bool>(args: ScoreArgs, raw: f32, row: i32, col: i32) -> f32 {
     if MASK {
@@ -378,6 +345,7 @@ fn score_elem<const MASK: bool>(args: ScoreArgs, raw: f32, row: i32, col: i32) -
     }
 }
 
+// Stage 5 helper: score the four MMA lanes held by one fragment.
 #[device]
 fn score_frag<const MASK: bool>(f: &mut [f32; 4], row0: i32, row1: i32, col: i32, args: ScoreArgs) {
     f[0] = score_elem::<MASK>(args, f[0], row0, col);
@@ -386,6 +354,7 @@ fn score_frag<const MASK: bool>(f: &mut [f32; 4], row0: i32, row1: i32, col: i32
     f[3] = score_elem::<MASK>(args, f[3], row1, col + 1);
 }
 
+// Stage 5: apply scale, softcap, ALiBi, and any needed masks to the QK score tile.
 #[device]
 pub fn apply_scores<
     const RFRAGS: usize,
@@ -427,6 +396,7 @@ pub fn apply_scores<
     }
 }
 
+// Stage 5 helper: walk the score tile using the compile-time masked or unmasked path.
 #[device]
 fn apply_score_tile<const MASK: bool, const RFRAGS: usize, const NKT: usize>(
     s: &mut [[f32; 4]],
@@ -451,6 +421,7 @@ fn apply_score_tile<const MASK: bool, const RFRAGS: usize, const NKT: usize>(
     }
 }
 
+// Stage 6: update online softmax state and pack probabilities for the next PV MMA.
 #[device]
 pub fn online_softmax_pack<
     const BF16: bool,
@@ -528,6 +499,55 @@ pub fn online_softmax_pack<
     }
 }
 
+// Stage 7: multiply packed probabilities by the staged V tile and accumulate output fragments.
+#[device]
+pub unsafe fn accumulate_values<
+    const BF16: bool,
+    const RFRAGS: usize,
+    const NKT: usize,
+    const NFO: usize,
+    const PV_CHUNKS: usize,
+>(
+    o_acc: &mut [[f32; 4]],
+    p_pack: &[[u32; 2]],
+    v_smem_base: *const u32,
+    tile: &LaunchTile,
+    layout: SmemLayout,
+) {
+    unsafe {
+        let mut kc = 0usize;
+        #[unroll]
+        while kc < PV_CHUNKS {
+            let mut a = [[0u32; 4]; RFRAGS];
+            let mut rf = 0usize;
+            #[unroll]
+            while rf < RFRAGS {
+                let p_lo = &p_pack[rf * NKT + kc * 2];
+                let p_hi = &p_pack[rf * NKT + kc * 2 + 1];
+                a[rf] = [p_lo[0], p_lo[1], p_hi[0], p_hi[1]];
+                rf += 1;
+            }
+            let mut d = 0usize;
+            #[unroll]
+            while d < NFO {
+                let l16 = (tile.lane_id & 15) as usize;
+                let b_row = kc * 16 + l16;
+                let b_col_u32 = d * 4;
+                let b = ldmatrix_x2_trans(v_smem_base.add(b_row * layout.stride + b_col_u32));
+                let mut rf = 0usize;
+                #[unroll]
+                while rf < RFRAGS {
+                    o_acc[rf * NFO + d] = mma::<BF16>(o_acc[rf * NFO + d], a[rf], b);
+                    rf += 1;
+                }
+                d += 1;
+            }
+            kc += 1;
+        }
+    }
+}
+
+// Stage 8: normalize output fragments, then write O and LSE to global memory.
 #[device]
 pub unsafe fn write_output<const BF16: bool, const RFRAGS: usize, const NFO: usize>(
     o: *mut u32,

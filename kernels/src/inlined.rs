@@ -1,3 +1,5 @@
+// Thin device wrappers around PTX, conversion, and MMA intrinsics used by the hot path.
+
 use cuda_device::convert::cvt_f16x2_f32;
 use cuda_device::device;
 use cuda_device::ptx_asm;

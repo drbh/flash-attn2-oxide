@@ -1,3 +1,5 @@
+// Compact runtime configuration and launch-derived indexing helpers for the forward kernel.
+
 use cuda_device::{thread, warp};
 
 #[derive(Clone, Copy)]

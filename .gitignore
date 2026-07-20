@@ -1,6 +1,7 @@
 /target
 /kernels/target
 /.venv
+.venv-local
 __pycache__/
 kernels-ptx
 build
