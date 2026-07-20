@@ -2,7 +2,7 @@
   description = "Flake for flash-attn2-oxide kernel";
 
   inputs = {
-    kernel-builder.url = "path:/home/drbh/Projects/kernels";
+    kernel-builder.url = "github:huggingface/kernels/support-rust-kernels";
   };
 
   outputs =

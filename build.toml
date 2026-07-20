@@ -6,7 +6,7 @@ name = "flash-attn2-oxide"
 version = 1
 
 [general.hub]
-repo-id = "kernels-community/flash-attn2-oxide"
+repo-id = "drbh/flash-attn2-oxide"
 
 # No C++ binding sources: the `__tvm_ffi_*` exports come from the Rust crate.
 [tvm-ffi]

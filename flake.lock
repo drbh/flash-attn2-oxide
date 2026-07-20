@@ -41,13 +41,18 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "narHash": "sha256-YyOimSVdBo5QHBRIwWho7KnFgDVjHDG0UhUBQrqHHYs=",
-        "path": "/home/drbh/Projects/kernels",
-        "type": "path"
+        "lastModified": 1784140948,
+        "narHash": "sha256-J1lPojcMbUgLFXA/8fiwzuRaK8TOvYuA59Sh+T2dCtE=",
+        "owner": "huggingface",
+        "repo": "kernels",
+        "rev": "8237e30541d08878ada6046cc5200ec2b9f24b7e",
+        "type": "github"
       },
       "original": {
-        "path": "/home/drbh/Projects/kernels",
-        "type": "path"
+        "owner": "huggingface",
+        "ref": "support-rust-kernels",
+        "repo": "kernels",
+        "type": "github"
       }
     },
     "nixpkgs": {
